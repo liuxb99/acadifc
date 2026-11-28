@@ -693,6 +693,16 @@ impl<'a> DwgObjectWriter<'a> {
         self.write_table_control_inner(table_handle, type_code, &owned);
     }
 
+    /// A table control lists its entries; if any live entry has no source
+    /// record (it was allocated after reading, e.g. a dimension text style),
+    /// replaying the raw control would emit a stale owned list and strict
+    /// readers (ACadSharp) cannot resolve the new entry by name. F-20-04.
+    fn control_membership_missing_raw(&self, entry_handles: &[Handle]) -> bool {
+        entry_handles
+            .iter()
+            .any(|handle| !self.document.raw_object_records.contains_key(handle))
+    }
+
     fn write_table_control_inner(
         &mut self,
         table_handle: Handle,
@@ -701,8 +711,12 @@ impl<'a> DwgObjectWriter<'a> {
     ) {
         // Phase 10: replay every untouched table control. The planner links
         // control → entry structurally, so any membership change marks the
-        // control dirty and this returns false.
-        if self.try_replay_raw(table_handle) {
+        // control dirty and this returns false. Defence in depth (F-20-04):
+        // never replay a control whose live membership contains an entry that
+        // has no source record.
+        if !self.control_membership_missing_raw(entry_handles)
+            && self.try_replay_raw(table_handle)
+        {
             return;
         }
         // Owner is always 0 for table controls (owned by header)
@@ -784,16 +798,19 @@ impl<'a> DwgObjectWriter<'a> {
     fn write_text_style_control(&mut self) {
         // Phase 10: an untouched control record replays byte for byte; a control
         // only becomes dirty when its entry list changed (the planner links
-        // control → entry structurally).
-        if self.try_replay_raw(self.document.text_styles.handle()) {
-            return;
-        }
+        // control → entry structurally). F-20-04: a newly installed style has no
+        // source record, so the raw control would replay a stale owned list.
         let handles: Vec<Handle> = self
             .document
             .text_styles
             .iter()
             .map(|s| s.handle)
             .collect();
+        if !self.control_membership_missing_raw(&handles)
+            && self.try_replay_raw(self.document.text_styles.handle())
+        {
+            return;
+        }
         self.write_table_control(
             self.document.text_styles.handle(),
             common::OBJ_STYLE_CONTROL,
@@ -850,10 +867,8 @@ impl<'a> DwgObjectWriter<'a> {
     fn write_dimstyle_control(&mut self) {
         // Phase 10: an untouched control record replays byte for byte; a control
         // only becomes dirty when its entry list changed (the planner links
-        // control → entry structurally).
-        if self.try_replay_raw(self.document.dim_styles.handle()) {
-            return;
-        }
+        // control → entry structurally). F-20-04: same stale-owned-list guard as
+        // the text style control for newly installed dimension styles.
         let table_handle = self.document.dim_styles.handle();
         let handles: Vec<Handle> = self
             .document
@@ -861,6 +876,11 @@ impl<'a> DwgObjectWriter<'a> {
             .iter()
             .map(|d| d.handle)
             .collect();
+        if !self.control_membership_missing_raw(&handles)
+            && self.try_replay_raw(table_handle)
+        {
+            return;
+        }
 
         self.write_common_non_entity_data(
             common::OBJ_DIMSTYLE_CONTROL,

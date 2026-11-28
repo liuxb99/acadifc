@@ -864,11 +864,18 @@ pub fn dirty_closure_with_index(
     // how duplicate-name table entries (AC1018 allows them) get resolved — the
     // entity is rewritten so its reference is re-addressed to the surviving
     // entry instead of pointing at a record that is not written.
+    //
+    // F-20-04: a *membership* edge to a NEW entry (allocated after reading, e.g.
+    // the dimension text style / DIMSTYLE) must also dirty the container. The
+    // control lists its entries, so replaying it verbatim would emit a stale
+    // owned list and strict readers cannot resolve the new entry. Previously the
+    // seed only considered raw/dirty handles, so a new table entry never dirtied
+    // its control.
     for (referrer, targets) in &graph.edges {
-        if targets
-            .iter()
-            .any(|(target, _)| index.deleted.contains(target))
-        {
+        if targets.iter().any(|(target, kind)| {
+            index.deleted.contains(target)
+                || (*kind == EdgeKind::Structural && index.new.contains(target))
+        }) {
             dirty.insert(*referrer);
         }
     }

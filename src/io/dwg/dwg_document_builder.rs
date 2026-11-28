@@ -2072,6 +2072,22 @@ impl DwgDocumentBuilder {
                 std::collections::HashMap::new()
             };
         let mut next_handle = document.header.handle_seed.max(1);
+        // F-20-06: a block record's ENDBLK handle can point at a handle that a
+        // non-marker object occupies (damaged/foreign file). The real ENDBLK
+        // record is then raw-only (unmodelled). Rehoming + synthesizing a new
+        // ENDBLK would duplicate it (+1 orphan ENDBLK). Instead adopt the
+        // unclaimed raw-only ENDBLK as the block marker so the writer replays it.
+        let claimed_end_handles: std::collections::HashSet<Handle> = document
+            .block_records
+            .iter()
+            .map(|record| record.block_end_handle)
+            .collect();
+        let raw_endblk_handles: Vec<Handle> = document
+            .raw_object_records
+            .iter()
+            .filter(|(_, record)| record.type_code == OBJ_ENDBLK)
+            .map(|(handle, _)| *handle)
+            .collect();
         for record in document.block_records.iter_mut() {
             if record.block_entity_handle.is_null()
                 || occupied.contains(&record.block_entity_handle)
@@ -2085,16 +2101,34 @@ impl DwgDocumentBuilder {
                 || occupied.contains(&record.block_end_handle)
             {
                 let stale = record.block_end_handle;
-                record.block_end_handle =
-                    allocate_marker(&mut occupied, &mut next_handle);
-                if std::env::var_os("P18_TRACE_MARKER").is_some() {
-                    let probe = trace_probe
-                        .get(&stale)
-                        .map(|v| v.as_str())
-                        .unwrap_or("not-in-document");
-                    eprintln!(
-                        "[p18] rehomed ENDBLK marker of '{}' {:X} -> {:X}: conflicting object is {}",
-                        record.name, stale.value(), record.block_end_handle.value(), probe);
+                // Prefer the unclaimed raw-only ENDBLK record: replay it instead
+                // of synthesizing a second marker (F-20-06).
+                let adopted = adopt_unclaimed_endblk(
+                    &occupied,
+                    &claimed_end_handles,
+                    &raw_endblk_handles,
+                    stale,
+                );
+                if let Some(handle) = adopted {
+                    record.block_end_handle = handle;
+                    occupied.insert(handle);
+                    if std::env::var_os("P18_TRACE_MARKER").is_some() {
+                        eprintln!(
+                            "[p18] adopted raw ENDBLK marker of '{}' {:X} -> {:X} (no synthesis)",
+                            record.name, stale.value(), handle.value());
+                    }
+                } else {
+                    record.block_end_handle =
+                        allocate_marker(&mut occupied, &mut next_handle);
+                    if std::env::var_os("P18_TRACE_MARKER").is_some() {
+                        let probe = trace_probe
+                            .get(&stale)
+                            .map(|v| v.as_str())
+                            .unwrap_or("not-in-document");
+                        eprintln!(
+                            "[p18] rehomed ENDBLK marker of '{}' {:X} -> {:X}: conflicting object is {}",
+                            record.name, stale.value(), record.block_end_handle.value(), probe);
+                    }
                 }
             } else {
                 occupied.insert(record.block_end_handle);
@@ -7329,5 +7363,56 @@ mod order_tests {
         let order = [Handle::new(11), Handle::new(12)];
         let err = restore_polyline2d_vertex_order(&mut v, &order).unwrap_err();
         assert!(err.contains("owned=2 decoded=3"), "{err}");
+    }
+}
+
+/// F-20-06: pick an unclaimed raw-only ENDBLK record to adopt as a block
+/// record's end marker instead of synthesizing a duplicate marker.
+///
+/// * `occupied` — every handle the semantic model already uses;
+/// * `claimed` — ENDBLK handles already referenced by another block record;
+/// * `raw_endblks` — ENDBLK handles that exist only as preserved raw records;
+/// * `stale` — the marker handle that collided (never adopt it again).
+fn adopt_unclaimed_endblk(
+    occupied: &std::collections::HashSet<Handle>,
+    claimed: &std::collections::HashSet<Handle>,
+    raw_endblks: &[Handle],
+    stale: Handle,
+) -> Option<Handle> {
+    raw_endblks
+        .iter()
+        .copied()
+        .find(|handle| !occupied.contains(handle) && !claimed.contains(handle) && *handle != stale)
+}
+
+#[cfg(test)]
+mod f20_06_marker_adoption_tests {
+    use super::adopt_unclaimed_endblk;
+    use crate::Handle;
+    use std::collections::HashSet;
+
+    #[test]
+    fn adopts_unclaimed_raw_endblk() {
+        let occupied: HashSet<Handle> = [Handle::new(0xA), Handle::new(0xB)].into_iter().collect();
+        let claimed: HashSet<Handle> = [Handle::new(0xC)].into_iter().collect();
+        let raw = [Handle::new(0xC), Handle::new(0xD), Handle::new(0xE)];
+        let adopted = adopt_unclaimed_endblk(&occupied, &claimed, &raw, Handle::new(0xA));
+        assert_eq!(adopted, Some(Handle::new(0xD)), "must adopt first unclaimed raw ENDBLK");
+    }
+
+    #[test]
+    fn never_adopts_claimed_or_stale() {
+        let occupied: HashSet<Handle> = [Handle::new(0xA)].into_iter().collect();
+        let claimed: HashSet<Handle> = [Handle::new(0xC), Handle::new(0xD)].into_iter().collect();
+        let raw = [Handle::new(0xC), Handle::new(0xD)];
+        assert_eq!(adopt_unclaimed_endblk(&occupied, &claimed, &raw, Handle::new(0xA)), None);
+    }
+
+    #[test]
+    fn skips_occupied_and_returns_none_without_candidates() {
+        let occupied: HashSet<Handle> = [Handle::new(0xB), Handle::new(0xC)].into_iter().collect();
+        let claimed: HashSet<Handle> = HashSet::new();
+        let raw = [Handle::new(0xB), Handle::new(0xC)];
+        assert_eq!(adopt_unclaimed_endblk(&occupied, &claimed, &raw, Handle::new(0xA)), None);
     }
 }
