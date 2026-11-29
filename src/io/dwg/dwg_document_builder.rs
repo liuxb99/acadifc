@@ -807,6 +807,7 @@ impl DwgDocumentBuilder {
                     .map(|&(idx, _)| idx);
 
                 let mut suffix = 0usize;
+                let mut renamed: Vec<String> = Vec::new();
                 for &(idx, h) in entries {
                     if Some(idx) == canonical_idx {
                         continue; // keep canonical name
@@ -815,9 +816,29 @@ impl DwgDocumentBuilder {
                     if let ParsedEntry::Block(_, ref mut data) = parsed_entries[idx] {
                         data.name = new_name.clone();
                     }
-                    maps.blocks.insert(h, new_name);
+                    maps.blocks.insert(h, new_name.clone());
+                    renamed.push(format!("{:#X}->{}", h, new_name));
                     suffix += 1;
                 }
+                // F-20-02: the source bytes contain duplicate BLOCK_HEADER names
+                // (DWG stores every paper space as "*Paper_Space"). Strict readers
+                // such as ACadSharp reject such files ("same key already added").
+                // The semantic model renames duplicates, but the raw records replay
+                // verbatim, so downstream consumers must be warned.
+                self.notifications.notify(
+                    NotificationType::Warning,
+                    format!(
+                        "duplicate BLOCK_HEADER name '{}' on {} records ({}); duplicates renamed to {}",
+                        base_name,
+                        entries.len(),
+                        entries
+                            .iter()
+                            .map(|(_, h)| format!("{:#X}", h))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        renamed.join(", ")
+                    ),
+                );
             }
         }
 
