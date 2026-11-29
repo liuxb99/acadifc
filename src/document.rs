@@ -2510,6 +2510,25 @@ impl CadDocument {
             .filter(|e| !matches!(e, EntityType::Block(_) | EntityType::BlockEnd(_)))
     }
 
+    /// Names and handles of the structural BLOCK marker entities.
+    ///
+    /// A normal DWG stores one BLOCK marker per block definition whose name
+    /// matches its block record (multi-layout files legitimately repeat the
+    /// *BLOCK_HEADER* name `*Paper_Space` while the BLOCK marker names are
+    /// unique: `*Paper_Space`, `*Paper_Space0`, ...). A damaged file can repeat
+    /// the *BLOCK marker* name too; strict readers (ACadSharp) then reject the
+    /// file with "an item with the same key has already been added". This
+    /// accessor lets callers warn without changing any bytes (F-20-02).
+    pub fn block_marker_names(&self) -> Vec<(Handle, String)> {
+        self.entities
+            .iter()
+            .filter_map(|entity| match entity.as_ref() {
+                EntityType::Block(block) => Some((block.common.handle, block.name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Iterate over all entities mutably. Copy-on-write per entity: iterating
     /// this after an undo snapshot detaches each entity from the shared Arc, so
     /// it is O(entities) deep only for bulk passes (save prep, handle reassign),

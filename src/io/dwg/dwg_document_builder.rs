@@ -820,25 +820,7 @@ impl DwgDocumentBuilder {
                     renamed.push(format!("{:#X}->{}", h, new_name));
                     suffix += 1;
                 }
-                // F-20-02: the source bytes contain duplicate BLOCK_HEADER names
-                // (DWG stores every paper space as "*Paper_Space"). Strict readers
-                // such as ACadSharp reject such files ("same key already added").
-                // The semantic model renames duplicates, but the raw records replay
-                // verbatim, so downstream consumers must be warned.
-                self.notifications.notify(
-                    NotificationType::Warning,
-                    format!(
-                        "duplicate BLOCK_HEADER name '{}' on {} records ({}); duplicates renamed to {}",
-                        base_name,
-                        entries.len(),
-                        entries
-                            .iter()
-                            .map(|(_, h)| format!("{:#X}", h))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        renamed.join(", ")
-                    ),
-                );
+                let _ = renamed; // F-20-02 detection moved to BLOCK marker names
             }
         }
 
