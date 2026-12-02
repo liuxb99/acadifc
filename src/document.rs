@@ -2471,6 +2471,11 @@ impl CadDocument {
         Ok(object_handle)
     }
 
+    /// Extension dictionary handle already attached to a block record.
+    pub fn block_extension_dictionary(&self, block_record_handle: Handle) -> Option<Handle> {
+        self.xdic_by_handle.get(&block_record_handle).copied()
+    }
+
     /// Handle of the model-space block record (`*Model_Space`), if present.
     pub fn model_space_block_record(&self) -> Option<Handle> {
         self.block_records
