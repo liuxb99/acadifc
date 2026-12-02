@@ -2425,6 +2425,78 @@ impl CadDocument {
         self.raw_passthrough_enabled = false;
     }
 
+    /// Get-or-create the extension-dictionary entry `key` of a block record.
+    ///
+    /// AutoCAD keeps per-block non-graphical data in a `DICTIONARY` attached to
+    /// the block record's xdictionary (draw order lives in the `ACAD_SORTENTS`
+    /// entry). This creates the dictionary on first use, registers the key and
+    /// returns the handle the caller must populate with the actual object (the
+    /// handle is reserved here and marked dirty so the writer emits both the
+    /// dictionary and the block record's xdictionary link).
+    pub fn block_extension_entry_handle(
+        &mut self,
+        block_record_handle: Handle,
+        key: &str,
+    ) -> Result<Handle> {
+        let dict_handle = match self.xdic_by_handle.get(&block_record_handle).copied() {
+            Some(handle) if self.objects.contains_key(&handle) => handle,
+            _ => {
+                let handle = self.allocate_handle();
+                let mut dictionary = crate::objects::Dictionary::new();
+                dictionary.handle = handle;
+                dictionary.owner = block_record_handle;
+                dictionary.hard_owner = true;
+                self.objects
+                    .insert(handle, crate::objects::ObjectType::Dictionary(dictionary));
+                self.xdic_by_handle.insert(block_record_handle, handle);
+                self.dirty_handles.insert(block_record_handle);
+                handle
+            }
+        };
+        if let Some(crate::objects::ObjectType::Dictionary(dictionary)) =
+            self.objects.get(&dict_handle)
+        {
+            if let Some(existing) = dictionary.get(key) {
+                return Ok(existing);
+            }
+        }
+        let object_handle = self.allocate_handle();
+        if let Some(crate::objects::ObjectType::Dictionary(dictionary)) =
+            self.objects.get_mut(&dict_handle)
+        {
+            dictionary.add_entry(key, object_handle);
+        }
+        self.dirty_handles.insert(dict_handle);
+        self.dirty_handles.insert(block_record_handle);
+        Ok(object_handle)
+    }
+
+    /// Handle of the model-space block record (`*Model_Space`), if present.
+    pub fn model_space_block_record(&self) -> Option<Handle> {
+        self.block_records
+            .iter()
+            .find(|record| record.is_model_space())
+            .map(|record| record.handle)
+    }
+
+    /// The `SORTENTSTABLE` object that owns the draw order of a block record.
+    ///
+    /// AutoCAD stores at most one per block (and one for model space); returned
+    /// as `(object handle, table)` so callers can mutate the table in place.
+    pub fn sort_entities_table_for(
+        &self,
+        block_record_handle: Handle,
+    ) -> Option<(Handle, &crate::objects::SortEntitiesTable)> {
+        self.objects.iter().find_map(|(handle, object)| match object {
+            crate::objects::ObjectType::SortEntitiesTable(table)
+                if table.block_owner_handle == block_record_handle =>
+            {
+                Some((*handle, table))
+            }
+            _ => None,
+        })
+    }
+
     /// Add a new paper space layout to the document.
     ///
     /// Creates the backing `*Paper_Space<N>` block record, a [`Layout`]
