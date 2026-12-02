@@ -427,9 +427,10 @@ fn prepare_header(
     // ── Update model-space extents only when geometry actually changed ──
     // A no-op save must keep the source EXTMIN/EXTMAX verbatim; an edited
     // drawing must recompute them so zoom-extents/limits stay correct.
-    let preserve = crate::io::dwg::p14_fix_enabled("extents_preserve")
-        && !geometry_changed
-        && document.dwg_source_version.is_some();
+    let preserve = document.preserve_header_extents
+        || (crate::io::dwg::p14_fix_enabled("extents_preserve")
+            && !geometry_changed
+            && document.dwg_source_version.is_some());
     if !preserve {
         if let Some(ref ext) = extents {
             h.model_space_extents_min = ext.min;

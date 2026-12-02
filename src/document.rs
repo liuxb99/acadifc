@@ -1222,6 +1222,13 @@ pub struct CadDocument {
     /// Enable raw passthrough for eligible, untouched records.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub raw_passthrough_enabled: bool,
+    /// Keep the source EXTMIN/EXTMAX verbatim even when records are rewritten.
+    ///
+    /// An edit that cannot move geometry (a colour/linetype change, a draw-order
+    /// table edit) must not let the writer recompute extents: the recomputed
+    /// model bounds of a real survey drawing can be wrong by orders of
+    /// magnitude, and AutoCAD's zoom-extents depends on this header pair.
+    pub preserve_header_extents: bool,
     /// Handles reserved by a caller before they are inserted (for example a
     /// patch that names the handle of every entity it is about to create).
     /// Allocation must never re-issue one of these.
@@ -1444,6 +1451,7 @@ impl CadDocument {
             dwg_source_version: None,
             raw_object_records: HashMap::new(),
             raw_passthrough_enabled: true,
+            preserve_header_extents: false,
             passthrough_report: PassthroughReport::default(),
             read_audit: None,
             source_handles: std::collections::HashSet::new(),
