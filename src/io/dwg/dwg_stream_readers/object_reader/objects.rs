@@ -745,16 +745,37 @@ pub struct WipeoutVariablesData {
 //  Reader functions
 // ════════════════════════════════════════════════════════════════════════
 
-/// Dictionary keys are ASCII identifiers ([A-Z0-9_:]). R13/R14 mis-sizes the
-/// key string, appending a few control/high bytes from the following field
-/// ("ACAD_FILTER\u{80}0…"), which broke exact-name lookups (xclip filters,
-/// gradient round-trip records). The trailing garbage is always non-printable
-/// or high-bit, so cut the key at the first such byte.
+/// Repair a dictionary key whose length was mis-sized by a source writer.
+///
+/// R13/R14 over-sizes the key string, appending a few garbage bytes from the
+/// following field ("ACAD_FILTER\u{80}0…"), which broke exact-name lookups
+/// (xclip filters, gradient round-trip records).  That garbage is a control
+/// character (C0/C1), U+FFFD, or the reversible `U+E000+byte` marker this crate
+/// uses for undecodable legacy bytes.
+///
+/// A dictionary key is a user-visible NAME, not an ASCII identifier: layout
+/// names such as `配置1` are stored here and AutoCAD allows any character the
+/// drawing code page can carry.  Truncating at the first non-ASCII character
+/// silently deleted every CJK layout key (the `ACAD_LAYOUT` entry read back as
+/// `""`), so only the proven garbage classes are cut.  A key whose first
+/// character looks like garbage is kept untouched: an empty key is always
+/// worse than a noisy one (it breaks lookups unconditionally).
 fn clean_dict_key(name: String) -> String {
-    match name.find(|c: char| (c as u32) < 0x20 || (c as u32) > 0x7e) {
+    match name.find(|c: char| is_mis_sized_key_garbage(c)) {
+        Some(0) | None => name,
         Some(pos) => name[..pos].to_string(),
-        None => name,
     }
+}
+
+/// Garbage classes a mis-sized dictionary key can end with.  Never includes
+/// valid non-ASCII text (CJK layout/layer names are legal keys).
+fn is_mis_sized_key_garbage(c: char) -> bool {
+    let value = c as u32;
+    c.is_control()
+        || value == 0xFFFD
+        // `U+E000`..`U+E0FF` is this crate's reversible marker for one
+        // undecodable legacy byte, never a character of a real name.
+        || (0xE000..=0xE0FF).contains(&value)
 }
 
 pub fn read_dictionary(reader: &mut DwgMergedReader, version: DwgVersion) -> DictionaryData {
@@ -1886,6 +1907,35 @@ mod tests {
         assert_eq!(def.file_name, "test.png");
         assert!(def.is_loaded);
         assert_eq!(def.size_in_pixels.x, 1024.0);
+    }
+
+    #[test]
+    fn dict_key_preserves_cjk_layout_name() {
+        // AutoCAD allows any character the drawing code page can carry as a
+        // LAYOUT / dictionary key. Truncating at the first non-ASCII character
+        // used to read `配置1` back as "" and lose the layout entry.
+        assert_eq!(clean_dict_key("配置1".to_string()), "配置1");
+        assert_eq!(clean_dict_key("控制圖".to_string()), "控制圖");
+        assert_eq!(clean_dict_key("ACAD_配置".to_string()), "ACAD_配置");
+        assert_eq!(clean_dict_key("Model".to_string()), "Model");
+    }
+
+    #[test]
+    fn dict_key_trims_mis_sized_trailing_garbage() {
+        // R13/R14 over-size the key string by a few bytes of the next field.
+        assert_eq!(clean_dict_key("ACAD_FILTER\u{80}0".to_string()), "ACAD_FILTER");
+        assert_eq!(
+            clean_dict_key("ACAD_FILTER\u{E000}\u{E0C8}".to_string()),
+            "ACAD_FILTER"
+        );
+        assert_eq!(clean_dict_key("SPATIAL\u{7f}".to_string()), "SPATIAL");
+    }
+
+    #[test]
+    fn dict_key_with_leading_garbage_is_never_emptied() {
+        // An empty key breaks every lookup; keeping a noisy one is recoverable.
+        let key = "\u{E000}\u{E0C8}abc".to_string();
+        assert_eq!(clean_dict_key(key.clone()), key);
     }
 
     #[test]

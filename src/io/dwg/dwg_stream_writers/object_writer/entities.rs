@@ -1403,8 +1403,9 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
 
-        // Tag, field length, flags
-        self.writer.write_variable_text(&att.tag);
+        // Tag, field length, flags — ATTRIB tag is a NAME (identity), never
+        // an escape-carrying text field; strict code-page bytes or fail closed.
+        self.write_name("ATTRIB_TAG", att.common.handle, &att.tag);
         self.writer.write_bit_short(att.field_length);
         let flag_byte = att.flags.to_bits();
         self.writer.write_byte(flag_byte as u8);
@@ -4679,8 +4680,8 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
 
-        // Tag, field length, flags
-        self.writer.write_variable_text(&e.tag);
+        // Tag, field length, flags — ATTDEF tag is a NAME (identity).
+        self.write_name("ATTDEF_TAG", e.common.handle, &e.tag);
         self.writer.write_bit_short(e.field_length);
         let flag_byte = e.flags.to_bits();
         self.writer.write_byte(flag_byte as u8);
@@ -4760,8 +4761,8 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
 
-        // Tag, field length, flags
-        self.writer.write_variable_text(&e.tag);
+        // Tag, field length, flags — ATTDEF tag is a NAME (identity).
+        self.write_name("ATTDEF_TAG", e.common.handle, &e.tag);
         self.writer.write_bit_short(e.field_length);
         let flag_byte = e.flags.to_bits();
         self.writer.write_byte(flag_byte as u8);

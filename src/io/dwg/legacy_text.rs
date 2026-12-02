@@ -222,6 +222,117 @@ pub(crate) fn encode_legacy_text(encoding: &'static Encoding, text: &str) -> Vec
     encode_legacy_text_mode(encoding, text, false)
 }
 
+/// Encode a pre-R2007 table/name field (LAYER, BLOCK_RECORD, LAYOUT, STYLE,
+/// DIMSTYLE, LTYPE, TABLESTYLE, UCS, VIEW, APPID, dictionary key, …).
+///
+/// Names are identity, not display text: AutoCAD stores them as raw code-page
+/// bytes and must decode them back with *classic* CP950/Big5 (not the WHATWG
+/// HKSCS encoder `encoding_rs` implements).  Writing `\U+XXXX` escapes or `?`
+/// in a name makes RENAME / COM `vla-item` / layout lookups fail, and writing a
+/// WHATWG-only (HKSCS) byte pair is worse: our own reader round-trips it while
+/// AutoCAD/LibreDWG silently drop the name.
+///
+/// This encoder therefore only emits bytes that are unambiguously representable
+/// in the target code page, and fails closed otherwise (the caller turns the
+/// error into a fidelity error that aborts the write):
+/// * `\U+XXXX` escapes are never produced (no escape fallback),
+/// * `?` is never produced (no silent replacement),
+/// * HKSCS-only bytes found by `reverse_bytes` are rejected (WHATWG Big5 can
+///   decode them, classic CP950 cannot — e.g. simplified 设/计/说),
+/// * the 264 characters where WHATWG Big5 and classic CP950 disagree
+///   (`cp950_fallback`) are rejected.
+pub(crate) fn encode_legacy_name(
+    encoding: &'static Encoding,
+    text: &str,
+) -> Result<Vec<u8>, NameEncodeError> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Reversible undecodable-byte marker: the source byte pair must be
+        // written back verbatim so a same-code-page no-op save is lossless.
+        if ch == MARKER {
+            if let Some(&next) = chars.peek() {
+                let value = next as u32;
+                if (MARKER_BASE..=MARKER_BASE + 0xFF).contains(&value) {
+                    out.push((value - MARKER_BASE) as u8);
+                    chars.next();
+                    continue;
+                }
+            }
+            return Err(NameEncodeError::new(encoding, text, ch, "unpaired private-use marker"));
+        }
+        if ch.is_ascii() {
+            out.push(ch as u8);
+            continue;
+        }
+        if crate::io::dwg::cp950_fallback::prefers_escape(encoding, ch) {
+            return Err(NameEncodeError::new(
+                encoding,
+                text,
+                ch,
+                "WHATWG Big5 byte pair differs from classic CP950",
+            ));
+        }
+        let mut buf = [0u8; 4];
+        let (encoded, _, unencodable) = encoding.encode(ch.encode_utf8(&mut buf));
+        if unencodable || encoded.is_empty() {
+            // `reverse_bytes` may still find a byte pair, but it comes from the
+            // WHATWG decoder's mapping (HKSCS) and classic CP950 readers cannot
+            // decode it -> that is the silent name loss this guard prevents.
+            return Err(NameEncodeError::new(
+                encoding,
+                text,
+                ch,
+                "no code-page byte for this character",
+            ));
+        }
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
+}
+
+/// A pre-R2007 NAME that cannot be written losslessly in the target code page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NameEncodeError {
+    /// The whole field value (for the fidelity report).
+    pub text: String,
+    /// The offending character.
+    pub ch: char,
+    /// `U+XXXX` of the offending character.
+    pub code_point: u32,
+    /// Target code page name.
+    pub code_page: &'static str,
+    /// Why the character is not representable.
+    pub reason: &'static str,
+}
+
+impl NameEncodeError {
+    fn new(
+        encoding: &'static Encoding,
+        text: &str,
+        ch: char,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            text: text.to_string(),
+            ch,
+            code_point: ch as u32,
+            code_page: encoding.name(),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for NameEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "name {:?} cannot be encoded in {}: character {:?} (U+{:04X}) {}",
+            self.text, self.code_page, self.ch, self.code_point, self.reason
+        )
+    }
+}
+
 fn encode_legacy_text_mode(
     encoding: &'static Encoding,
     text: &str,

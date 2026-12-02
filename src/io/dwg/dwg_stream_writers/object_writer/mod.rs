@@ -280,6 +280,40 @@ fn sanitize_legacy_font_name(
 }
 
 impl<'a> DwgObjectWriter<'a> {
+    /// Write a pre-R2007 NAME field (symbol-table entry, block record, layout,
+    /// dictionary key, attribute tag, xref path) without ever falling back to a
+    /// literal `\U+XXXX` escape, `?`, or a WHATWG-only (HKSCS) byte pair.
+    ///
+    /// Names are identity: AutoCAD stores them as raw drawing-code-page bytes
+    /// and RENAME / COM `vla-item` / layout lookup compare those bytes.  A name
+    /// that cannot be represented in the target code page is a hard fidelity
+    /// error (reported with field, handle, offending character and code page)
+    /// instead of silent corruption; `reject_fidelity_errors` then aborts the
+    /// write.  Entity text (TEXT/MTEXT/ATTRIB content) keeps using
+    /// `write_variable_text_entity`, where `\U+XXXX` is AutoCAD semantics.
+    pub(super) fn write_name(&mut self, field: &str, handle: Handle, text: &str) {
+        if self.dxf_version >= crate::types::DxfVersion::AC1021 {
+            // R2007+ stores names as UTF-16: lossless for every character.
+            self.writer.write_variable_text(text);
+            return;
+        }
+        match crate::io::dwg::legacy_text::encode_legacy_name(
+            self.encoding_ctx.target_encoding,
+            text,
+        ) {
+            Ok(_) => self.writer.write_variable_text(text),
+            Err(error) => {
+                self.fidelity_errors.push(format!(
+                    "{field} handle {:#X}: {error}",
+                    handle.value()
+                ));
+                // These bytes are never published: reject_fidelity_errors aborts
+                // the write before the file is finalized.
+                self.writer.write_variable_text("");
+            }
+        }
+    }
+
     /// Return the original record bytes for an untouched, same-version object.
     /// Only AC1018 text updates opt into this MVP; changed handles and any
     /// cross-version write fall back to the normal semantic serializer.
@@ -962,7 +996,7 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        self.writer.write_variable_text(&entry.name);
+        self.write_name("VX_ENTRY", entry.handle, &entry.name);
         self.writer.write_bit(entry.is_xref_reference);
         self.writer.write_bit_short(if entry.is_xref_resolved {
             256
@@ -1062,8 +1096,8 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        // Entry name
-        self.writer.write_variable_text(&layer.name);
+        // Entry name — strict name encoding (no \\U+ escapes in names)
+        self.write_name("LAYER", layer.handle, &layer.name);
 
         // Xref-dependant bit
         self.write_xref_dependant_bit_value(layer.flags.xref_dependent);
@@ -1167,8 +1201,8 @@ impl<'a> DwgObjectWriter<'a> {
             anno,
         );
 
-        // Entry name
-        self.writer.write_variable_text(&style.name);
+        // Entry name — strict name encoding (no \\U+ escapes in names)
+        self.write_name("STYLE", style.handle, &style.name);
 
         // Xref-dependant: an xref-dependent style keeps its flag (and the
         // external reference block pointer); writing a hardcoded "false"
@@ -1262,7 +1296,7 @@ impl<'a> DwgObjectWriter<'a> {
         );
 
         // Entry name
-        self.writer.write_variable_text(&ltype.name);
+        self.write_name("LTYPE", ltype.handle, &ltype.name);
         // Xref-dependent flag — preserve the value read from the source DWG
         // instead of unconditionally writing false (round-trip fidelity).
         self.write_xref_dependant_bit_value(ltype.xref_dependent);
@@ -1391,7 +1425,7 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        self.writer.write_variable_text(&view.name);
+        self.write_name("VIEW", view.handle, &view.name);
         self.write_xref_table_flags(
             view.xref_reference,
             view.xref_resolved,
@@ -1491,7 +1525,7 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        self.writer.write_variable_text(&ucs.name);
+        self.write_name("UCS", ucs.handle, &ucs.name);
         self.write_xref_table_flags(
             ucs.xref_reference,
             ucs.xref_resolved,
@@ -1607,7 +1641,7 @@ impl<'a> DwgObjectWriter<'a> {
         );
 
         // Common: Entry name TV 2
-        self.writer.write_variable_text(&vport.name);
+        self.write_name("VPORT", vport.handle, &vport.name);
         self.write_xref_table_flags(
             vport.xref_reference,
             vport.xref_resolved,
@@ -1805,7 +1839,7 @@ impl<'a> DwgObjectWriter<'a> {
         let name: String = app.name.chars()
             .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | ',' | '=' | '`'))
             .collect();
-        self.writer.write_variable_text(&name);
+        self.write_name("APPID", app.handle, &name);
         self.write_xref_dependant_bit();
 
         // Unknown byte (group 71)
@@ -1857,8 +1891,8 @@ impl<'a> DwgObjectWriter<'a> {
             anno,
         );
 
-        // Common: Entry name TV 2
-        self.writer.write_variable_text(&ds.name);
+        // Common: Entry name TV 2 — strict name encoding
+        self.write_name("DIMSTYLE", ds.handle, &ds.name);
         self.write_xref_table_flags(
             ds.xref_reference,
             ds.xref_resolved,
@@ -2556,7 +2590,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         // Entry name (DWG uses bare names without numeric suffixes)
         let dwg_name = dwg_block_name(&record.name);
-        self.writer.write_variable_text(dwg_name);
+        self.write_name("BLOCK_RECORD", record.handle, dwg_name);
         // Xref dependant
         self.write_xref_dependant_bit();
 
@@ -2598,7 +2632,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_3bit_double(base_pt);
 
         // Xref path
-        self.writer.write_variable_text(&record.xref_path);
+        self.write_name("BLOCK_XREF_PATH", record.handle, &record.xref_path);
 
         // R2000+: insert count bytes + block description + preview data
         if self.version.r2000_plus() {
@@ -2783,7 +2817,7 @@ impl<'a> DwgObjectWriter<'a> {
         // markers with the same name (ACadSharp: "An item with the same key
         // *Paper_Space has already been added", 47 corpus files).
         let _ = use_raw_name;
-        self.writer.write_variable_text(block_marker_name(name));
+        self.write_name("BLOCK_MARKER", common.handle, block_marker_name(name));
 
         self.register_object(common.handle);
     }

@@ -123,34 +123,186 @@ pub fn dwg_code_page_name(index: u16) -> &'static str {
 /// True when the document contains CJK text in a user-visible string.
 ///
 /// Used to avoid writing Chinese content into an ANSI_1252 document: AutoCAD
-/// 2006 cannot render those bytes and reports them as `\\U+` escapes, and a
-/// font name damaged that way makes SHLOAD abort.
+/// 2006 cannot render those bytes, and a name that cannot be represented makes
+/// RENAME / COM `vla-item` / layout lookup fail (the writer turns an
+/// unrepresentable NAME into a hard fidelity error, so this scan is what keeps
+/// that error from firing for ordinary Chinese drawings).
+///
+/// This must cover **every** field that is written as a pre-R2007 legacy
+/// string, not just the obvious tables.  A layout name that exists only as the
+/// ACAD_LAYOUT dictionary key, an ATTRIB value, an MLEADER text, an xref path
+/// or a plot style name is enough to require BIG5: if the code page is not
+/// upgraded those fields hit the lossy encoder (historically literal
+/// `\U+XXXX` bytes), which is exactly the bad-file symptom this guards.
+///
+/// Scanned structures:
+/// * header `$DWGCODEPAGE`,
+/// * TEXT_STYLE (name, SHX / BigFont), LAYER, LTYPE (name, description,
+///   complex linetype text), BLOCK_RECORD (name, xref path, description),
+///   DIMSTYLE (name + DIMPOST/DIMAPOST/DIMBLK names), APPID, VIEW, VPORT, UCS,
+///   VX table,
+/// * objects: LAYOUT (name + all plot strings), every DICTIONARY key and
+///   DictionaryVariable value, GROUP, MLINESTYLE, MLEADERSTYLE, TABLESTYLE,
+///   SCALE, PLOTSETTINGS, ImageDefinition / UnderlayDefinition paths,
+///   VISUALSTYLE, MATERIAL, GEODATA, XRECORD text values,
+/// * entities: common layer, TEXT/MTEXT (value, style), ATTRIB/ATTDEF
+///   (tag, value, prompt), MLEADER text, DIMENSION text/override,
+///   INSERT block name, BLOCK name/description/xref path, TOLERANCE text,
+///   TABLE (name, description, cell text), HATCH pattern name.
 pub fn document_has_cjk(document: &crate::document::CadDocument) -> bool {
     use crate::io::dwg::legacy_text::has_cjk;
     if has_cjk(&document.header.code_page) {
         return false;
     }
-    let style_strings = document
+    let any = |text: &str| has_cjk(text);
+
+    // ── Symbol tables ──────────────────────────────────────────────
+    if document
         .text_styles
         .iter()
-        .any(|s| has_cjk(&s.name) || has_cjk(&s.font_file) || has_cjk(&s.big_font_file));
-    if style_strings {
+        .any(|s| any(&s.name) || any(&s.font_file) || any(&s.big_font_file))
+    {
         return true;
     }
-    if document.layers.iter().any(|l| has_cjk(&l.name)) {
+    if document.layers.iter().any(|l| any(&l.name)) {
         return true;
     }
-    if document.block_records.iter().any(|b| has_cjk(&b.name)) {
+    if document.line_types.iter().any(|l| {
+        any(&l.name)
+            || any(&l.description)
+            || l.elements.iter().any(|seg| {
+                seg.complex
+                    .as_ref()
+                    .and_then(|cx| cx.text())
+                    .is_some_and(|text| any(text))
+            })
+    }) {
         return true;
     }
+    if document
+        .block_records
+        .iter()
+        .any(|b| any(&b.name) || any(&b.xref_path) || any(&b.description))
+    {
+        return true;
+    }
+    if document.dim_styles.iter().any(|d| {
+        any(&d.name)
+            || any(&d.dimpost)
+            || any(&d.dimapost)
+            || any(&d.dimblk_name)
+            || any(&d.dimblk1_name)
+            || any(&d.dimblk2_name)
+            || any(&d.dimaltmzs)
+            || any(&d.dimmzs)
+    }) {
+        return true;
+    }
+    if document.app_ids.iter().any(|a| any(&a.name)) {
+        return true;
+    }
+    if document.views.iter().any(|v| any(&v.name)) {
+        return true;
+    }
+    if document.vports.iter().any(|v| any(&v.name)) {
+        return true;
+    }
+    if document.ucss.iter().any(|u| any(&u.name)) {
+        return true;
+    }
+    if document.vx_table.iter().any(|v| any(&v.name)) {
+        return true;
+    }
+
+    // ── Non-graphical objects (layouts, dictionaries, styles, …) ───
+    use crate::objects::{Dictionary, ObjectType};
+    let dict_has_cjk = |d: &Dictionary| d.entries.iter().any(|(key, _)| any(key));
+    for object in document.objects.values() {
+        let hit = match object {
+            ObjectType::Layout(l) => {
+                any(&l.name)
+                    || any(&l.plot_page_name)
+                    || any(&l.plot_printer_name)
+                    || any(&l.paper_size)
+                    || any(&l.plot_view_name)
+                    || any(&l.plot_style_sheet)
+            }
+            ObjectType::Dictionary(d) => dict_has_cjk(d),
+            ObjectType::DictionaryWithDefault(d) => d.entries.iter().any(|(key, _)| any(key)),
+            ObjectType::DictionaryVariable(v) => any(&v.value),
+            ObjectType::Group(g) => any(&g.name) || any(&g.description),
+            ObjectType::MLineStyle(s) => any(&s.name) || any(&s.description),
+            ObjectType::MultiLeaderStyle(s) => any(&s.name) || any(&s.description),
+            ObjectType::TableStyle(s) => any(&s.name) || any(&s.description),
+            ObjectType::Scale(s) => any(&s.name),
+            ObjectType::PlotSettings(p) => {
+                any(&p.page_name)
+                    || any(&p.printer_name)
+                    || any(&p.paper_size)
+                    || any(&p.plot_view_name)
+                    || any(&p.current_style_sheet)
+            }
+            ObjectType::ImageDefinition(i) => any(&i.file_name),
+            ObjectType::UnderlayDefinition(u) => {
+                any(&u.file_path) || any(&u.page_name) || any(&u.name)
+            }
+            ObjectType::VisualStyle(v) => any(&v.description),
+            ObjectType::Material(m) => any(&m.name) || any(&m.description),
+            ObjectType::GeoData(g) => {
+                any(&g.coordinate_system_definition)
+                    || any(&g.coordinate_system_datum)
+                    || any(&g.coordinate_system_wkt)
+                    || any(&g.geo_rss_tag)
+                    || any(&g.observation_from_tag)
+                    || any(&g.observation_to_tag)
+            }
+            ObjectType::XRecord(x) => x
+                .entries
+                .iter()
+                .any(|entry| entry.value.as_string().is_some_and(any)),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+
+    // ── Entities ───────────────────────────────────────────────────
+    use crate::entities::EntityType;
     document.entities().any(|e| {
         let common = e.common();
-        has_cjk(&common.layer)
-            || match e {
-                crate::entities::EntityType::Text(t) => has_cjk(&t.value) || has_cjk(&t.style),
-                crate::entities::EntityType::MText(t) => has_cjk(&t.value) || has_cjk(&t.style),
-                _ => false,
+        if any(&common.layer) {
+            return true;
+        }
+        match e {
+            EntityType::Text(t) => any(&t.value) || any(&t.style),
+            EntityType::MText(t) => any(&t.value) || any(&t.style),
+            EntityType::AttributeDefinition(a) => {
+                any(&a.tag) || any(&a.prompt) || any(&a.default_value) || any(&a.text_style)
             }
+            EntityType::AttributeEntity(a) => any(&a.tag) || any(&a.value) || any(&a.text_style),
+            EntityType::MultiLeader(m) => any(&m.context.text_string),
+            EntityType::Dimension(d) => {
+                let base = d.base();
+                any(&base.text)
+                    || base.user_text.as_deref().is_some_and(any)
+                    || any(&base.style_name)
+                    || any(&base.block_name)
+            }
+            EntityType::Insert(i) => any(&i.block_name),
+            EntityType::Block(b) => any(&b.name) || any(&b.description) || any(&b.xref_path),
+            EntityType::Tolerance(t) => any(&t.text),
+            EntityType::Table(t) => {
+                any(&t.name)
+                    || any(&t.description)
+                    || t.rows.iter().any(|row| {
+                        row.cells.iter().any(|cell| any(cell.text_value()))
+                    })
+                    || t.columns.iter().any(|col| any(&col.name))
+            }
+            EntityType::Hatch(h) => any(&h.pattern.name) || any(&h.gradient_color.name),
+            _ => false,
+        }
     })
 }
 

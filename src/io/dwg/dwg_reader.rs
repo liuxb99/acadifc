@@ -637,6 +637,21 @@ fn read_t16(cur: &mut &[u8], utf16: bool) -> String {
 
 /// Parse the decompressed `AcDb:SummaryInfo` section (R2004+): eight fixed
 /// strings, three 8-byte timers, then the custom-property pairs.
+/// Parse the `MEASUREMENT` value out of an AcDb:Template section.
+///
+/// Layout: `T16 description` (RS byte length + chars, i.e. a String16) followed
+/// by `RS MEASUREMENT` (0 = English/imperial, 1 = Metric). A real AutoCAD file
+/// with an empty description is exactly 4 bytes: `00 00` + measurement.
+fn parse_template_measurement(buf: &[u8]) -> Option<i16> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let description_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let offset = 2usize.checked_add(description_len)?;
+    let bytes = buf.get(offset..offset + 2)?;
+    Some(i16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
 fn parse_summary_info(buf: &[u8], utf16: bool) -> crate::document::SummaryInfo {
     let mut cur: &[u8] = buf;
     let mut si = crate::document::SummaryInfo {
@@ -855,6 +870,16 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         document.header.code_page =
             crate::io::dxf::code_page::dwg_code_page_name(info.code_page).to_string();
+        // 3b. Template section: MEASUREMENT (0 = imperial, 1 = metric).
+        // AC1018+ stores it here (T16 description followed by RS MEASUREMENT);
+        // the header-variables stream does not carry it, so without this the
+        // unit system of every Chinese engineering drawing read back as
+        // English and a subsequent save wrote `MEASUREMENT 0`.
+        if let Ok(template_buf) = self.get_section_buffer("AcDb:Template", &info) {
+            if let Some(measurement) = parse_template_measurement(&template_buf) {
+                document.header.measurement = measurement;
+            }
+        }
         self.report_progress(40);
 
         // 4. Read Handle Map (AcDb:Handles)

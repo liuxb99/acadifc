@@ -1084,7 +1084,7 @@ impl<'a> DwgObjectWriter<'a> {
         );
 
         if !self.version.r2010_plus() {
-            self.writer.write_variable_text(&value.name);
+            self.write_name("TABLESTYLE", value.handle, &value.name);
             self.writer
                 .write_bit_short(value.flow_direction as i16);
             self.writer.write_bit_short(value.flags.bits());
@@ -1097,7 +1097,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_legacy_table_row_style(&value.header_row_style);
         } else {
             self.writer.write_byte(value.modern_unknown_byte);
-            self.writer.write_variable_text(&value.name);
+            self.write_name("TABLESTYLE", value.handle, &value.name);
             self.writer.write_bit_long(value.modern_unknown_long1);
             self.writer.write_bit_long(value.modern_unknown_long2);
             self.writer
@@ -1390,9 +1390,10 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_byte(if dict.hard_owner { 1 } else { 0 });
         }
 
-        // Entry names + handles
+        // Entry names + handles — dictionary keys are user-visible NAMES
+        // (ACAD_LAYOUT keys are layout names, possibly CJK).
         for (name, handle) in &entries {
-            self.writer.write_variable_text(name);
+            self.write_name("DICTIONARY_KEY", dict.handle, name);
             // Dictionary item handles ALWAYS use reference code 2 (soft owner),
             // regardless of the hard-owner flag. The hard/soft distinction is
             // carried only by the is_hardowner byte (and the DXF 350/360 group),
@@ -1439,7 +1440,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_byte(if dict.hard_owner { 1 } else { 0 });
 
         for (name, handle) in &entries {
-            self.writer.write_variable_text(name);
+            self.write_name("DICTIONARY_KEY", dict.handle, name);
             // Dictionary item handles always use reference code 2 (see
             // write_dictionary) — never code 3, which AutoCAD rejects.
             self.writer
@@ -1513,7 +1514,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         // ── Layout-specific data ──
         // Layout name (TV)
-        self.writer.write_variable_text(&layout.name);
+        self.write_name("LAYOUT", layout.handle, &layout.name);
         // Tab order (BL 71)
         self.writer.write_bit_long(layout.tab_order as i32);
         // Layout flags (BS 70)
@@ -1855,7 +1856,7 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        self.writer.write_variable_text(&style.name);
+        self.write_name("MLINESTYLE", style.handle, &style.name);
         self.writer.write_variable_text(&style.description);
 
         // Flags — DWG binary format swaps some pairs vs the DXF enum:
@@ -2142,7 +2143,7 @@ impl<'a> DwgObjectWriter<'a> {
         );
 
         self.writer.write_bit_short(0); // unknown BS
-        self.writer.write_variable_text(&scale.name);
+        self.write_name("SCALE", scale.handle, &scale.name);
         self.writer.write_bit_double(scale.paper_units);
         self.writer.write_bit_double(scale.drawing_units);
         self.writer.write_bit(scale.is_unit_scale);

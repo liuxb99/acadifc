@@ -2399,6 +2399,32 @@ impl CadDocument {
         Some(Arc::try_unwrap(entity).unwrap_or_else(|a| (*a).clone()))
     }
 
+    /// Set the drawing's output code page (DXF `$DWGCODEPAGE` / DWG
+    /// file-header 0x13) and keep the persisted DWG code-page id in sync.
+    ///
+    /// Callers that override the code page of an existing drawing (a CLI
+    /// `--codepage ANSI_950` option, a conversion tool, …) **must** use this
+    /// instead of assigning [`HeaderVariables::code_page`] directly.  The DWG
+    /// writer takes the numeric file-header id from
+    /// [`CadDocument::dwg_code_page_index`], so setting only the name would
+    /// leave the source file's id in place: the header would still claim e.g.
+    /// 41 (BIG5) while every string is encoded as GBK — unreadable names in
+    /// AutoCAD, and a self-round-trip that silently "succeeds" because the
+    /// reader uses the stale id to decode.
+    ///
+    /// This also disables raw object replay: bytes read with the old code page
+    /// are not valid in the new one, so every string-bearing record must be
+    /// re-encoded semantically.
+    pub fn set_output_code_page(&mut self, code_page: &str) {
+        self.header.code_page = code_page.to_string();
+        self.dwg_code_page_index =
+            Some(crate::io::dxf::code_page::dwg_code_page_index(code_page));
+        // The numeric id above is now the *target*, not the source: replaying
+        // raw records would publish bytes in the previous encoding. Force a
+        // full semantic rewrite so every legacy string is re-encoded.
+        self.raw_passthrough_enabled = false;
+    }
+
     /// Add a new paper space layout to the document.
     ///
     /// Creates the backing `*Paper_Space<N>` block record, a [`Layout`]

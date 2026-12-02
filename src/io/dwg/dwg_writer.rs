@@ -117,6 +117,32 @@ impl DwgWriter {
 //  Validation
 // ════════════════════════════════════════════════════════════════════════════
 
+/// Maintenance release byte (file-header 0x0B) to write.
+///
+/// A same-format SaveAs preserves the source value (AutoCAD records the
+/// maintenance release of the program that saved the file).  A cross-version
+/// SaveAs must not carry a stale byte into the target format: an AC1018 file
+/// written from an AC1032 document used to keep AC1032's `0x04`, while every
+/// real AutoCAD/ODA AC1018 pair uses `0x00`/`0x44`/`0x4C`/`0x68`.  Such an
+/// unknown pair makes strict consumers (AutoCAD 2006) pick the wrong parser.
+/// Unknown/illegal values therefore fall back to the canonical AC1018 value
+/// `0x4C` (AutoCAD 2006); a legal preserved value is kept as-is.
+fn output_maintenance_version(document: &CadDocument, version: DxfVersion) -> u8 {
+    let canonical = aux_header_writer::dwg_maintenance_version(version) as u8;
+    if document.maintenance_version == 0 {
+        return canonical;
+    }
+    if version == DxfVersion::AC1018 {
+        const AC1018_LEGAL: [u8; 4] = [0x00, 0x44, 0x4C, 0x68];
+        return if AC1018_LEGAL.contains(&document.maintenance_version) {
+            document.maintenance_version
+        } else {
+            canonical
+        };
+    }
+    document.maintenance_version
+}
+
 /// Validate that the document version is supported for DWG writing.
 /// Fail the write rather than silently emitting a lossy reference (e.g. a
 /// changed STYLE name that has no matching table entry).
@@ -524,7 +550,7 @@ fn write_ac15<W: Write + Seek>(
     fhw.add_section(section_names::OBJ_FREE_SPACE, obj_free_space);
 
     // ── Section: Template ──
-    let template = build_template();
+    let template = build_template(document.header.measurement);
     fhw.add_section(section_names::TEMPLATE, template);
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
@@ -572,11 +598,7 @@ fn write_ac18<W: Write + Seek>(
     // value so R2013 files are always well-formed.
     // Preserve the source maintenance release; only fresh documents fall back
     // to the canonical per-version value.
-    let maint = if document.maintenance_version != 0 {
-        document.maintenance_version
-    } else {
-        aux_header_writer::dwg_maintenance_version(version) as u8
-    };
+    let maint = output_maintenance_version(document, version);
 
     // AC18 writer reserves 0x100 bytes at file start for metadata
     let mut fhw = DwgFileHeaderWriterAC18::new(version, maint, output)?;
@@ -626,13 +648,9 @@ fn write_ac18<W: Write + Seek>(
     let corrected_header = prepare_header(document, &handle_map_u32, &extents, geometry_changed);
 
     // The AuxHeader and the file-header metadata must agree on the
-    // maintenance release; preserve the source value when we have one.
-    let maint = document.maintenance_version;
-    let maintenance_version = if maint != 0 {
-        maint
-    } else {
-        aux_header_writer::dwg_maintenance_version(version) as u8
-    };
+    // maintenance release; preserve a legal source value, normalise a stale
+    // cross-version one (see `output_maintenance_version`).
+    let maintenance_version = output_maintenance_version(document, version);
 
     // ── Section: Header (uses synced + corrected header) ──
     let header_encoding = encoding_ctx.target_encoding;
@@ -717,7 +735,7 @@ fn write_ac18<W: Write + Seek>(
     fhw.add_section(output, section_names::OBJ_FREE_SPACE, &obj_free_space, true, PAGE_SIZE)?;
 
     // ── Section: Template ──
-    let template = build_template();
+    let template = build_template(document.header.measurement);
     fhw.add_section(output, section_names::TEMPLATE, &template, true, PAGE_SIZE)?;
 
     // ── Section: Handles (last — needs objects data) ──
@@ -826,7 +844,7 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::OBJ_FREE_SPACE, &obj_free_space)?;
 
     // Template
-    let template = build_template();
+    let template = build_template(document.header.measurement);
     fhw.add_section(output, section_names::TEMPLATE, &template)?;
 
     // Handles (needs objects data for offsets)
@@ -929,10 +947,17 @@ fn build_obj_free_space(
 /// Contains template description length (0 = no template).
 /// AutoCAD reference files only write the 4-byte RL length with no
 /// MEASUREMENT field when the template description is empty.
-fn build_template() -> Vec<u8> {
+fn build_template(measurement: i16) -> Vec<u8> {
     let mut data = Vec::with_capacity(4);
-    // RL (raw long = 4 bytes): template description length (0)
-    data.extend_from_slice(&0i32.to_le_bytes());
+    // T16 (String16): RS byte length + chars. Empty description -> RS 0.
+    data.extend_from_slice(&0u16.to_le_bytes());
+    // RS MEASUREMENT — 0 = English/imperial, 1 = Metric. The AcDb:Template
+    // section (ODA "section 4") is where AutoCAD stores MEASUREMENT; without
+    // it a reader consumes the next section's bytes as the value (LibreDWG
+    // reports a garbage MEASUREMENT) and the 26106 drawing's imperial/metric
+    // state is not preserved. A real AutoCAD 2004 file's template section is
+    // exactly these 4 bytes (RS 0 + RS measurement).
+    data.extend_from_slice(&measurement.to_le_bytes());
     data
 }
 
@@ -1543,9 +1568,10 @@ mod tests {
 
     #[test]
     fn test_build_template() {
-        let t = build_template();
+        let t = build_template(1);
         assert_eq!(t.len(), 4);
-        assert_eq!(i32::from_le_bytes([t[0], t[1], t[2], t[3]]), 0); // desc length (RL = 4 bytes)
+        assert_eq!(u16::from_le_bytes([t[0], t[1]]), 0); // T16 empty description
+        assert_eq!(i16::from_le_bytes([t[2], t[3]]), 1); // MEASUREMENT (RS)
     }
 
     #[test]
